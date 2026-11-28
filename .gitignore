@@ -1244,3 +1244,6 @@ buildNumber.properties
 # the file: git applies the last matching pattern.
 !scripts/
 !postgres/scripts/
+
+# Same trap: the "Kernel Module Compile Results" rule *.mod* matches go.mod.
+!go.mod
