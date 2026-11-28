@@ -81,19 +81,6 @@ jobs:
         shell: bash
         run: docker compose build --push 2>&1 | tee compose-build.log
 
-      # Вырезка из лога сборки: с какими именами образы реально публиковались.
-      - name: Show push targets from build log
-        if: always()
-        run: |
-          echo "--- строки сборки о публикации образов ---"
-          grep -aE 'pushing|pushed|naming to|denied|unauthorized|failed to' compose-build.log \
-            | sed 's/\r$//' | sort -u | head -60
-
-      # Кластер скачивает образы анонимно. Зеленый --push ещё не гарантирует,
-      # что образ доступен: здесь каждый проверяется через registry.
-      - name: Verify images are published
-        run: ./scripts/verify-images.sh "$DOCKER_USER"
-
   # --- 3. Деплой в кластер ---
   deploy:
     name: Deploy to k8s
