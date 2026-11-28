@@ -1,4 +1,5 @@
 name: GitHub Classroom Workflow
+
 on:
   push:
     branches:
@@ -6,30 +7,101 @@ on:
   pull_request:
     branches:
       - master
+
+env:
+  # Namespace, в который деплоимся; должен совпадать с третьим аргументом
+  # в .github/classroom/autograding.json.
+  NAMESPACE: test
+  # Префикс образов в Docker Hub (секреты настроить в настройках репозитория).
+  DOCKER_USER: ${{ secrets.DOCKER_USERNAME }}
+
 jobs:
   build:
     name: Autograding
-    runs-on: ubuntu-latest
+    # Версия образа зафиксирована: на ubuntu-24.04 newman предустановлен,
+    # а в более новых образах (26.04) его нет — см. шаг "Install newman".
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # --- 1. Сборка приложения и юнит-тесты ---
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build and unit tests
+        run: |
+          go vet ./...
+          go test ./...
+          go build ./...
+
+      # --- 2. Сборка и публикация docker-образов ---
       - uses: docker/setup-buildx-action@v2
 
-      # TODO build and run unit tests
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Build images
+      - name: Build and push images
         timeout-minutes: 10
         run: docker compose build --push
 
-      # TODO deploy to k8s with liveness and readyness probes
+      # --- 3. Подключение к managed-кластеру (см. DEPLOY.md) ---
+      - name: Setup kubectl
+        run: |
+          mkdir -p "$HOME/.kube"
+          # Секрет KUBE_CONFIG — base64(kubeconfig). Если содержимое
+          # оказалось не base64, считаем, что секрет хранит сам kubeconfig.
+          cfg=$(printf '%s' "${{ secrets.KUBE_CONFIG }}" | base64 -d 2>/dev/null || true)
+          if ! grep -q '^apiVersion:' <<<"$cfg"; then
+            cfg="${{ secrets.KUBE_CONFIG }}"
+          fi
+          printf '%s\n' "$cfg" > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+          kubectl cluster-info
+
+      - uses: azure/setup-helm@v4
+
+      # Ingress Controller ставится один раз на кластер; шаг идемпотентен —
+      # если nginx ingressclass уже есть, ничего не делает.
+      - name: Ingress controller (install if missing)
+        run: |
+          if ! kubectl get ingressclass nginx >/dev/null 2>&1; then
+            helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+            helm repo update
+            helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+              -n ingress-nginx --create-namespace \
+              --set controller.service.externalTrafficPolicy=Local \
+              --wait --timeout 5m
+          fi
+
+      # --- 4. Деплой сервисов (postgres + 4 helm-релиза) ---
+      - name: Deploy to k8s
+        run: ./scripts/deploy.sh "$DOCKER_USER" "$NAMESPACE"
+
+      # Провайдер назначает LoadBalancer'у IP или hostname уже после
+      # установки контроллера; подкладываем адрес в postman-окружение.
+      - name: Point postman at the ingress address
+        run: |
+          url=$(./scripts/ingress-url.sh)
+          echo "baseUrl -> $url"
+          tmp=$(mktemp)
+          jq --arg u "$url" '.values[0].value = $u' v3/postman/environment.json > "$tmp"
+          mv "$tmp" v3/postman/environment.json
 
       - name: Wait before services are ready
-        run: kubectl wait -n test -l app.kubernetes.io/name=gateway pod --for=condition=Ready --timeout 3m
-      
-      # TODO setup parameters in classroom/autograding.json
-      
+        run: kubectl wait -n "$NAMESPACE" -l app.kubernetes.io/name=gateway pod --for=condition=Ready --timeout 3m
+
+      # Скрипт автопроверки вызывает newman; на свежих образах раннера он
+      # не предустановлен, поэтому ставим при необходимости.
+      - name: Install newman
+        run: command -v newman >/dev/null || npm install -g newman
+
+      # --- 5. Autograding (./scripts/test-script.sh v3 payment test) ---
       - name: Autograding
         uses: education/autograding@v1
         continue-on-error: true

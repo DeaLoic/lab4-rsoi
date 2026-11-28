@@ -1,0 +1,12 @@
+.git
+.github
+images
+postgres
+scripts
+v1
+v2
+v3
+v4
+*.md
+docker-compose.yml
+Dockerfile.*

@@ -1,0 +1,6 @@
+image: local/lab4-cars:latest
+port: 8070
+env:
+  DATABASE_URL: postgres://program:test@postgres:5432/cars?sslmode=disable
+ingress:
+  enabled: false

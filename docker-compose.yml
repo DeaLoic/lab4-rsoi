@@ -1,0 +1,86 @@
+services:
+  postgres:
+    image: library/postgres:13
+    container_name: postgres
+    restart: on-failure
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "postgres"
+      POSTGRES_DB: postgres
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./postgres/:/docker-entrypoint-initdb.d/
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  cars-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.cars
+    image: ${DOCKER_USER:-local}/lab4-cars:latest
+    container_name: cars-service
+    restart: on-failure
+    environment:
+      DATABASE_URL: postgres://program:test@postgres:5432/cars?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8070:8070"
+
+  rental-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.rental
+    image: ${DOCKER_USER:-local}/lab4-rental:latest
+    container_name: rental-service
+    restart: on-failure
+    environment:
+      DATABASE_URL: postgres://program:test@postgres:5432/rentals?sslmode=disable
+      GATEWAY_URL: http://gateway-service:8080
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8060:8060"
+
+  payment-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.payment
+    image: ${DOCKER_USER:-local}/lab4-payment:latest
+    container_name: payment-service
+    restart: on-failure
+    environment:
+      DATABASE_URL: postgres://program:test@postgres:5432/payments?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8050:8050"
+
+  gateway-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    image: ${DOCKER_USER:-local}/lab4-gateway:latest
+    container_name: gateway-service
+    restart: on-failure
+    environment:
+      CARS_SERVICE_URL: http://cars-service:8070
+      RENTAL_SERVICE_URL: http://rental-service:8060
+      PAYMENT_SERVICE_URL: http://payment-service:8050
+    depends_on:
+      - cars-service
+      - rental-service
+      - payment-service
+    ports:
+      - "8080:8080"
+
+volumes:
+  db-data:

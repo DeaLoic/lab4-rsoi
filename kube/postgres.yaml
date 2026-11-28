@@ -1,0 +1,112 @@
+# База данных: один физический инстанс postgres, три виртуальные базы
+# (cars, rentals, payments) создаёт init-скрипт при первом старте.
+# Манифест не привязан к namespace и к провайдеру: применяется командой
+# `kubectl apply -n <namespace> -f kube/postgres.yaml` в любой кластер
+# (managed или локальный). PVC без storageClassName использует StorageClass
+# кластера по умолчанию.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+data:
+  init.sql: |
+    CREATE ROLE program WITH PASSWORD 'test';
+    ALTER ROLE program WITH LOGIN;
+    -- право создавать свои базы (сервисы создают базу автоматически, если её нет)
+    ALTER ROLE program WITH CREATEDB;
+
+    CREATE DATABASE cars;
+    GRANT ALL PRIVILEGES ON DATABASE cars TO program;
+
+    CREATE DATABASE rentals;
+    GRANT ALL PRIVILEGES ON DATABASE rentals TO program;
+
+    CREATE DATABASE payments;
+    GRANT ALL PRIVILEGES ON DATABASE payments TO program;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: lab4-rsoi
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/part-of: lab4-rsoi
+    spec:
+      containers:
+        - name: postgres
+          image: library/postgres:13
+          env:
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              value: "postgres"
+            - name: POSTGRES_DB
+              value: postgres
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          volumeMounts:
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            initialDelaySeconds: 3
+            periodSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: init
+          configMap:
+            name: postgres-init
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-data
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432

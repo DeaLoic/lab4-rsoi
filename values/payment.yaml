@@ -1,0 +1,6 @@
+image: local/lab4-payment:latest
+port: 8050
+env:
+  DATABASE_URL: postgres://program:test@postgres:5432/payments?sslmode=disable
+ingress:
+  enabled: false

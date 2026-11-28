@@ -1,0 +1,20 @@
+# Значения по умолчанию; каждый сервис переопределяет их своим файлом
+# (values/cars.yaml, values/rental.yaml, values/payment.yaml, values/gateway.yaml).
+
+# Образ сервиса (в CI переопределяется через --set image=...).
+image: local/lab4-service:latest
+# Always: тег фиксирован (latest), а узлов в managed-кластере несколько —
+# каждый должен тянуть свежий образ при деплое.
+imagePullPolicy: Always
+
+# Порт, который слушает сервис (совпадает с containerPort и портом Service).
+port: 8080
+
+replicas: 1
+
+# Переменные окружения сервиса.
+env: {}
+
+# Ingress публикует сервис наружу; включён только у gateway.
+ingress:
+  enabled: false

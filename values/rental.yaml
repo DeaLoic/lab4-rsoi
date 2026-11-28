@@ -1,0 +1,7 @@
+image: local/lab4-rental:latest
+port: 8060
+env:
+  DATABASE_URL: postgres://program:test@postgres:5432/rentals?sslmode=disable
+  GATEWAY_URL: http://gateway:8080
+ingress:
+  enabled: false

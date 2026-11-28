@@ -2,6 +2,9 @@
 
 ![GitHub Classroom Workflow](../../workflows/GitHub%20Classroom%20Workflow/badge.svg?branch=master)
 
+> Инструкция по подключению managed-кластера (любой провайдер) и деплою —
+> в [DEPLOY.md](DEPLOY.md).
+
 ## Deploy to Cloud
 
 ### Формулировка
