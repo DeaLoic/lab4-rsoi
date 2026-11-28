@@ -12,21 +12,25 @@ env:
   # Namespace, в который деплоимся; должен совпадать с третьим аргументом
   # в .github/classroom/autograding.json.
   NAMESPACE: test
-  # Префикс образов в Docker Hub (секреты настроить в настройках репозитория).
+  # Префикс образов в Docker Hub (секреты — в настройках репозитория).
   DOCKER_USER: ${{ secrets.DOCKER_USERNAME }}
 
+# Джобы одного прогона идут строго по цепочке, а параллельные прогоны друг
+# друга отменяют: в кластер нельзя деплоить двумя прогонами сразу, тесты
+# выключают/включают payment и помешали бы соседнему прогону.
+concurrency:
+  group: classroom-deploy
+  cancel-in-progress: true
+
 jobs:
+  # --- 1. Сборка приложения и юнит-тесты ---
   build:
-    name: Autograding
-    # Версия образа зафиксирована: на ubuntu-24.04 newman предустановлен,
-    # а в более новых образах (26.04) его нет — см. шаг "Install newman".
+    name: Build and unit tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      # --- 1. Сборка приложения и юнит-тесты ---
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -37,7 +41,31 @@ jobs:
           go test ./...
           go build ./...
 
-      # --- 2. Сборка и публикация docker-образов ---
+  # --- 2. Сборка и публикация docker-образов ---
+  images:
+    name: Build and push images
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Диагностика: куда именно compose отправит образы. Значение DOCKER_USER
+      # в логе замаскировано (***), поэтому печатаем его длину.
+      - name: Show where compose pushes images
+        run: |
+          if [ -n "$DOCKER_USER" ]; then
+            echo "DOCKER_USER: задан, длина ${#DOCKER_USER}"
+          else
+            echo "DOCKER_USER: ПУСТОЙ -> compose подставит 'local/' (фолбэк в docker-compose.yml)"
+          fi
+          echo "--- образы после интерполяции docker-compose.yml ---"
+          docker compose config --images
+          if [ -z "$DOCKER_USER" ]; then
+            echo "::error file=docker-compose.yml::Секрет DOCKER_USERNAME пуст или отсутствует: образы уйдут в local/, а не в твой аккаунт Docker Hub"
+            exit 1
+          fi
+
       - uses: docker/setup-buildx-action@v2
 
       - name: Login to Docker Hub
@@ -46,25 +74,43 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      # shell: bash включает pipefail — без него ошибка сборки за tee была бы
+      # проглочена и шаг остался бы зелёным.
       - name: Build and push images
         timeout-minutes: 10
-        run: docker compose build --push
+        shell: bash
+        run: docker compose build --push 2>&1 | tee compose-build.log
 
-      # --- 3. Подключение к managed-кластеру (см. DEPLOY.md) ---
-      - name: Setup kubectl
+      # Вырезка из лога сборки: с какими именами образы реально публиковались.
+      - name: Show push targets from build log
+        if: always()
         run: |
-          mkdir -p "$HOME/.kube"
-          # Секрет KUBE_CONFIG — base64(kubeconfig). Если содержимое
-          # оказалось не base64, считаем, что секрет хранит сам kubeconfig.
-          cfg=$(printf '%s' "${{ secrets.KUBE_CONFIG }}" | base64 -d 2>/dev/null || true)
-          if ! grep -q '^apiVersion:' <<<"$cfg"; then
-            cfg="${{ secrets.KUBE_CONFIG }}"
-          fi
-          printf '%s\n' "$cfg" > "$HOME/.kube/config"
-          chmod 600 "$HOME/.kube/config"
-          kubectl cluster-info
+          echo "--- строки сборки о публикации образов ---"
+          grep -aE 'pushing|pushed|naming to|denied|unauthorized|failed to' compose-build.log \
+            | sed 's/\r$//' | sort -u | head -60
+
+      # Кластер скачивает образы анонимно. Зеленый --push ещё не гарантирует,
+      # что образ доступен: здесь каждый проверяется через registry.
+      - name: Verify images are published
+        run: ./scripts/verify-images.sh "$DOCKER_USER"
+
+  # --- 3. Деплой в кластер ---
+  deploy:
+    name: Deploy to k8s
+    runs-on: ubuntu-24.04
+    needs: images
+    timeout-minutes: 20
+    outputs:
+      base_url: ${{ steps.ingress.outputs.base_url }}
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: azure/setup-helm@v4
+
+      - name: Setup kubectl
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: ./scripts/ci-kubeconfig.sh
 
       # Ingress Controller ставится один раз на кластер; шаг идемпотентен —
       # если nginx ingressclass уже есть, ничего не делает.
@@ -79,29 +125,55 @@ jobs:
               --wait --timeout 5m
           fi
 
-      # --- 4. Деплой сервисов (postgres + 4 helm-релиза) ---
+      # postgres (kube/postgres.yaml) + 4 helm-релиза (charts/service).
       - name: Deploy to k8s
         run: ./scripts/deploy.sh "$DOCKER_USER" "$NAMESPACE"
 
-      # Провайдер назначает LoadBalancer'у IP или hostname уже после
-      # установки контроллера; подкладываем адрес в postman-окружение.
-      - name: Point postman at the ingress address
+      # Адрес ingress передаётся в джобу автопроверки через output:
+      # каждая джоба выполняется на новом раннере, общего состояния нет.
+      - name: Resolve ingress address
+        id: ingress
         run: |
           url=$(./scripts/ingress-url.sh)
-          echo "baseUrl -> $url"
-          tmp=$(mktemp)
-          jq --arg u "$url" '.values[0].value = $u' v3/postman/environment.json > "$tmp"
-          mv "$tmp" v3/postman/environment.json
+          echo "base_url=$url" >> "$GITHUB_OUTPUT"
+          echo "Приложение: $url" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Wait before services are ready
         run: kubectl wait -n "$NAMESPACE" -l app.kubernetes.io/name=gateway pod --for=condition=Ready --timeout 3m
+
+  # --- 4. Автопроверка (./scripts/test-script.sh v3 payment test) ---
+  # Имя джобы "Autograding" менять нельзя: education/autograding записывает
+  # результат в check run с этим именем и требует, чтобы он был единственным.
+  autograding:
+    name: Autograding
+    runs-on: ubuntu-24.04
+    needs: deploy
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Скрипт автопроверки делает kubectl scale, поэтому кластер нужен и здесь.
+      - name: Setup kubectl
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: ./scripts/ci-kubeconfig.sh
 
       # Скрипт автопроверки вызывает newman; на свежих образах раннера он
       # не предустановлен, поэтому ставим при необходимости.
       - name: Install newman
         run: command -v newman >/dev/null || npm install -g newman
 
-      # --- 5. Autograding (./scripts/test-script.sh v3 payment test) ---
+      - name: Point postman at the ingress address
+        env:
+          BASE_URL: ${{ needs.deploy.outputs.base_url }}
+        run: |
+          echo "baseUrl -> $BASE_URL"
+          tmp=$(mktemp)
+          jq --arg u "$BASE_URL" '.values[0].value = $u' v3/postman/environment.json > "$tmp"
+          mv "$tmp" v3/postman/environment.json
+
       - name: Autograding
         uses: education/autograding@v1
         continue-on-error: true
